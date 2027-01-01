@@ -2360,6 +2360,29 @@ $('#back').hidden=ui.view==='home';
 buildNav();render();
 checkLink();
 nativeSetup();
+ /* ===== Offline (native) bridge: paste this just before the </script> tag in charlietube.html ===== */
+function offlinePlugin(){
+  return window.Capacitor && Capacitor.Plugins && Capacitor.Plugins.OfflineVideo;
+}
+
+/* Scans every video on the phone. Returns [] on the web or if permission is denied. */
+async function offlineScan(){
+  const P = offlinePlugin();
+  if(!P) return [];
+  try {
+    const r = await P.scan();
+    return r.videos || [];
+  } catch(e) {
+    return [];
+  }
+}
+
+/* Plays one phone video in the native player. v = an item from offlineScan(). */
+async function offlinePlay(v){
+  const P = offlinePlugin();
+  if(!P) return;
+  await P.play({ uri: v.uri, name: v.name });
+ }
 </script>
 </body>
 </html>
