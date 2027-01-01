@@ -1,0 +1,246 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Create Capacitor project
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6
+          npx cap init CharlieTube com.charlie.tube --web-dir=www
+          rm -f capacitor.config.ts
+          cat > capacitor.config.json << 'EOF'
+          {
+            "appId": "com.charlie.tube",
+            "appName": "CharlieTube",
+            "webDir": "www",
+            "plugins": {
+              "CapacitorHttp": { "enabled": true }
+            }
+          }
+          EOF
+          mkdir -p www
+          cp charlietube.html www/index.html
+          npx cap add android
+          unzip -o charlietube-icons.zip -d icons_tmp
+          cp -r icons_tmp/android/. android/app/src/main/res/
+          npx cap sync android
+
+      - name: Write native offline code
+        run: |
+          D=android/app/src/main/java/com/charlie/tube
+          mkdir -p $D
+          cat > $D/MainActivity.java << 'EOF'
+          package com.charlie.tube;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(OfflineVideoPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          EOF
+          cat > $D/OfflineVideoPlugin.java << 'EOF'
+          package com.charlie.tube;
+
+          import android.Manifest;
+          import android.content.ContentUris;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.MediaStore;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.PermissionState;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.getcapacitor.annotation.Permission;
+          import com.getcapacitor.annotation.PermissionCallback;
+
+          @CapacitorPlugin(name = "OfflineVideo", permissions = {
+            @Permission(alias = "mediaNew", strings = {Manifest.permission.READ_MEDIA_VIDEO}),
+            @Permission(alias = "mediaOld", strings = {Manifest.permission.READ_EXTERNAL_STORAGE})
+          })
+          public class OfflineVideoPlugin extends Plugin {
+
+            private String alias() {
+              return Build.VERSION.SDK_INT >= 33 ? "mediaNew" : "mediaOld";
+            }
+
+            @PluginMethod
+            public void scan(PluginCall call) {
+              if (getPermissionState(alias()) != PermissionState.GRANTED) {
+                requestPermissionForAlias(alias(), call, "permsCallback");
+                return;
+              }
+              doScan(call);
+            }
+
+            @PermissionCallback
+            private void permsCallback(PluginCall call) {
+              if (call == null) return;
+              if (getPermissionState(alias()) == PermissionState.GRANTED) {
+                doScan(call);
+              } else {
+                call.reject("permission denied");
+              }
+            }
+
+            private void doScan(PluginCall call) {
+              try {
+                JSArray arr = new JSArray();
+                String[] proj = {
+                  MediaStore.Video.Media._ID,
+                  MediaStore.Video.Media.DISPLAY_NAME,
+                  MediaStore.Video.Media.DURATION,
+                  MediaStore.Video.Media.SIZE,
+                  MediaStore.Video.Media.DATE_ADDED
+                };
+                try (Cursor c = getContext().getContentResolver().query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI, proj, null, null,
+                    MediaStore.Video.Media.DATE_ADDED + " DESC")) {
+                  if (c != null) {
+                    while (c.moveToNext()) {
+                      long id = c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media._ID));
+                      JSObject o = new JSObject();
+                      o.put("id", id);
+                      o.put("uri", ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString());
+                      o.put("name", c.getString(c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)));
+                      o.put("duration", c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)));
+                      o.put("size", c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)));
+                      o.put("added", c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)));
+                      arr.put(o);
+                    }
+                  }
+                }
+                JSObject r = new JSObject();
+                r.put("videos", arr);
+                call.resolve(r);
+              } catch (Exception e) {
+                call.reject("scan failed: " + e.getMessage());
+              }
+            }
+
+            @PluginMethod
+            public void play(PluginCall call) {
+              String uri = call.getString("uri", "");
+              String name = call.getString("name", "Video");
+              if (uri.isEmpty()) {
+                call.reject("no uri");
+                return;
+              }
+              Intent i = new Intent(getContext(), PlayerActivity.class);
+              i.setData(Uri.parse(uri));
+              i.putExtra("name", name);
+              getActivity().startActivity(i);
+              call.resolve();
+            }
+          }
+          EOF
+          cat > $D/PlayerActivity.java << 'EOF'
+          package com.charlie.tube;
+
+          import android.app.Activity;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.MediaMetadata;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.ui.PlayerView;
+
+          public class PlayerActivity extends Activity {
+            private ExoPlayer player;
+
+            @Override
+            protected void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+              PlayerView view = new PlayerView(this);
+              view.setUseController(true);
+              setContentView(view);
+
+              player = new ExoPlayer.Builder(this).build();
+              view.setPlayer(player);
+
+              Uri uri = getIntent().getData();
+              String name = getIntent().getStringExtra("name");
+              if (uri != null) {
+                MediaMetadata meta = new MediaMetadata.Builder()
+                    .setTitle(name == null ? "Video" : name).build();
+                player.setMediaItem(new MediaItem.Builder().setUri(uri).setMediaMetadata(meta).build());
+                player.prepare();
+                player.setPlayWhenReady(true);
+              }
+            }
+
+            @Override
+            protected void onDestroy() {
+              if (player != null) {
+                player.release();
+                player = null;
+              }
+              super.onDestroy();
+            }
+          }
+          EOF
+
+      - name: Manifest and dependencies
+        run: |
+          python3 - <<'EOF'
+          m = 'android/app/src/main/AndroidManifest.xml'
+          t = open(m, encoding='utf-8').read()
+          perms = ['READ_MEDIA_VIDEO', 'INTERNET']
+          block = ''
+          for x in perms:
+              if 'android.permission.' + x + '"' not in t:
+                  block += '    <uses-permission android:name="android.permission.' + x + '" />\n'
+          block += '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
+          t = t.replace('<application', block + '    <application', 1)
+          if 'PlayerActivity' not in t:
+              act = '    <activity android:name=".PlayerActivity" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />\n'
+              t = t.replace('</application>', act + '    </application>', 1)
+          open(m, 'w', encoding='utf-8').write(t)
+
+          g = 'android/app/build.gradle'
+          s = open(g, encoding='utf-8').read()
+          if 'media3-exoplayer' not in s:
+              s = s.replace('dependencies {', 'dependencies {\n    implementation "androidx.media3:media3-exoplayer:1.4.1"\n    implementation "androidx.media3:media3-ui:1.4.1"', 1)
+              open(g, 'w', encoding='utf-8').write(s)
+          EOF
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CharlieTube-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
